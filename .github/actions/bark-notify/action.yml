@@ -1,0 +1,44 @@
+name: "Bark Notify"
+description: "Send a Bark push notification (Apple Bark app). No-op when key is empty."
+
+inputs:
+  key:
+    description: "Bark device key. Empty = skip notification."
+    required: false
+    default: ""
+  title:
+    description: "Notification title"
+    required: true
+  body:
+    description: "Notification body"
+    required: true
+  sound:
+    description: "Notification sound (glass / alarm / ...)"
+    required: false
+    default: "glass"
+  url:
+    description: "Tap URL"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - shell: bash
+      env:
+        BARK_KEY: ${{ inputs.key }}
+        BARK_TITLE: ${{ inputs.title }}
+        BARK_BODY: ${{ inputs.body }}
+        BARK_SOUND: ${{ inputs.sound }}
+        BARK_URL: ${{ inputs.url }}
+      run: |
+        if [[ -z "${BARK_KEY}" ]]; then
+          echo "Bark key 为空，跳过通知。"
+          exit 0
+        fi
+        curl -sf -G "https://api.day.app/${BARK_KEY}" \
+          --data-urlencode "title=${BARK_TITLE}" \
+          --data-urlencode "body=${BARK_BODY}" \
+          --data-urlencode "sound=${BARK_SOUND}" \
+          --data-urlencode "url=${BARK_URL}" \
+          >/dev/null || echo "Bark 推送失败（不影响编译）"

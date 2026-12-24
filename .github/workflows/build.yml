@@ -1,0 +1,232 @@
+name: 云编译 ImmortalWrt (RAX3000M)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "固件源码（默认官方 24.10）"
+        type: choice
+        options:
+          - official-24.10
+          - imm237-6.6
+          - cudy
+        default: official-24.10
+      config_file:
+        description: "编译配置文件路径（留空则按源码自动选择）"
+        required: false
+        default: ""
+      lan_ip:
+        description: "默认 LAN IP（留空 = 192.168.1.23）"
+        required: false
+        default: ""
+      notify:
+        description: "Bark 推送编译进度"
+        type: boolean
+        default: true
+
+env:
+  # 未配置 Secret 时使用默认 key；建议在 Settings > Secrets > Actions 中添加 BARK_KEY 后自动生效
+  BARK_KEY: ${{ secrets.BARK_KEY || 'genMFkPnbNuNTFRKNxwyze' }}
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    if: github.event.repository.owner.id == github.event.sender.id
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: 记录开始时间 & 解析源码仓库
+        id: meta
+        env:
+          INPUT_SOURCE: ${{ inputs.source }}
+          INPUT_CONFIG: ${{ inputs.config_file }}
+          INPUT_LAN_IP: ${{ inputs.lan_ip }}
+        run: |
+          echo "START_TS=$(date +%s)" >> "$GITHUB_ENV"
+
+          case "${INPUT_SOURCE}" in
+            official-24.10)
+              REPO_URL="https://github.com/immortalwrt/immortalwrt"
+              REPO_BRANCH="openwrt-24.10"
+              DEFAULT_CONFIG="configs/rax3000m.config"
+              ;;
+            imm237-6.6)
+              REPO_URL="https://github.com/Tabitha012/immortalwrt-mt798x-6.6"
+              REPO_BRANCH="openwrt-24.10-6.6"
+              DEFAULT_CONFIG="configs/rax3000m.config"
+              ;;
+            cudy)
+              REPO_URL="https://github.com/padavanonly/immortalwrt-mt798x-6.6"
+              REPO_BRANCH="cudy"
+              DEFAULT_CONFIG="configs/cudy.config"
+              ;;
+            *)
+              echo "未知源码: ${INPUT_SOURCE}"; exit 1 ;;
+          esac
+
+          CONFIG_FILE="${INPUT_CONFIG}"
+          [[ -z "$CONFIG_FILE" ]] && CONFIG_FILE="$DEFAULT_CONFIG"
+
+          LAN_IP="${INPUT_LAN_IP}"
+          [[ -z "$LAN_IP" ]] && LAN_IP="192.168.1.23"
+
+          {
+            echo "REPO_URL=$REPO_URL"
+            echo "REPO_BRANCH=$REPO_BRANCH"
+            echo "CONFIG_FILE=$CONFIG_FILE"
+            echo "LAN_IP=$LAN_IP"
+          } >> "$GITHUB_ENV"
+
+          echo "源码: $REPO_URL @ $REPO_BRANCH"
+          echo "配置: $CONFIG_FILE"
+          echo "LAN : $LAN_IP"
+
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d /usr/local/lib/android 2>/dev/null
+          sudo -E apt-get -y update
+          sudo -E apt-get -y purge azure-cli ghc* zulu* llvm* firefox google* dotnet* powershell openjdk* mongodb* moby* || true
+          sudo -E apt-get -y install $(curl -fsSL https://raw.githubusercontent.com/P3TERX/Actions-OpenWrt/main/depends-ubuntu-2204)
+          sudo -E apt-get -y autoremove --purge
+          sudo -E apt-get clean
+          sudo timedatectl set-timezone "${TZ}"
+
+      - name: 进度 10% · 编译环境初始化完成
+        if: success() && inputs.notify
+        uses: ./.github/actions/bark-notify
+        with:
+          key: ${{ env.BARK_KEY }}
+          title: "RAX3000M 编译进度"
+          body: "进度 10%\n阶段: 编译环境初始化完成\n即将拉取源码"
+          url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: 拉取源码
+        run: |
+          git clone -q --single-branch --depth=1 --branch="${REPO_BRANCH}" "${REPO_URL}" openwrt
+
+      - name: 进度 25% · 源码拉取完成
+        if: success() && inputs.notify
+        uses: ./.github/actions/bark-notify
+        with:
+          key: ${{ env.BARK_KEY }}
+          title: "RAX3000M 编译进度"
+          body: "进度 25%\n阶段: 源码拉取完成\n即将执行 diy2 定制脚本"
+          url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: 执行 diy2 定制脚本（第三方源 / LAN IP / 首次开机配置）
+        run: |
+          cd openwrt
+          chmod +x ../scripts/diy2.sh
+          bash ../scripts/diy2.sh "${LAN_IP}"
+
+      - name: 进度 55% · 定制脚本执行完成
+        if: success() && inputs.notify
+        uses: ./.github/actions/bark-notify
+        with:
+          key: ${{ env.BARK_KEY }}
+          title: "RAX3000M 编译进度"
+          body: "进度 55%\n阶段: 第三方源已添加、feeds 已更新、LAN IP 已修改\n即将加载编译配置"
+          url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: 加载编译配置
+        run: |
+          if [[ -e "${CONFIG_FILE}" ]]; then
+            cp "${CONFIG_FILE}" openwrt/.config
+            echo "已加载配置: ${CONFIG_FILE}"
+          else
+            echo "警告: 未找到 ${CONFIG_FILE}，使用源码默认配置"
+          fi
+
+      - name: 注入自定义 files 文件夹（如果存在）
+        run: |
+          if [[ -d "files" ]]; then
+            cp -a files openwrt/files
+            echo "自定义 files 文件夹已注入。"
+          else
+            echo "未检测到 files 文件夹，跳过。"
+          fi
+
+      - name: 进度 60% · 配置加载完成
+        if: success() && inputs.notify
+        uses: ./.github/actions/bark-notify
+        with:
+          key: ${{ env.BARK_KEY }}
+          title: "RAX3000M 编译进度"
+          body: "进度 60%\n阶段: 配置加载完成\n即将下载依赖包"
+          url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: 下载依赖包
+        run: |
+          cd openwrt
+          make defconfig
+          make download -j8
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 进度 75% · 依赖下载完成，开始核心编译
+        if: success() && inputs.notify
+        uses: ./.github/actions/bark-notify
+        with:
+          key: ${{ env.BARK_KEY }}
+          title: "RAX3000M 编译进度"
+          body: "进度 75%\n阶段: 依赖包下载完成\n开始核心编译（最耗时，约 1~2.5 小时）"
+          url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: 修复 Rust 校验导致的编译失败
+        run: |
+          cd openwrt
+          make package/feeds/packages/rust/host/prepare V=s || true
+          find build_dir/ -type f -name ".cargo-checksum.json" -exec sed -i 's/"Cargo.toml.orig":"[^"]*",//g' {} + || true
+          find build_dir/ -type f -name ".cargo-checksum.json" -exec sed -i 's/,"Cargo.toml.orig":"[^"]*"//g' {} + || true
+
+      - name: 编译固件
+        id: compile
+        run: |
+          cd openwrt
+          echo "$(nproc) threads"
+          make -j$(($(nproc) + 1)) V=s || make -j1 || make -j1 V=s
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: 整理固件
+        id: organize
+        if: steps.compile.outputs.status == 'success' && !cancelled()
+        run: |
+          cd openwrt/bin/targets/*/*
+          rm -rf packages
+          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: 上传固件到 Artifacts
+        uses: actions/upload-artifact@main
+        if: steps.organize.outputs.status == 'success' && !cancelled()
+        with:
+          name: RAX3000M_${{ inputs.source }}_Firmware
+          path: ${{ env.FIRMWARE }}
+
+      - name: 统计耗时
+        if: always()
+        run: |
+          END_TS=$(date +%s)
+          START_TS="${START_TS:-$END_TS}"
+          DIFF=$((END_TS - START_TS))
+          DURATION="$((DIFF / 3600)) 小时 $(( (DIFF % 3600) / 60 )) 分钟"
+          echo "DURATION=${DURATION}" >> "$GITHUB_ENV"
+          echo "总耗时: ${DURATION}"
+
+      - name: 最终结果通知
+        if: always() && inputs.notify
+        uses: ./.github/actions/bark-notify
+        with:
+          key: ${{ env.BARK_KEY }}
+          title: "RAX3000M 编译结果"
+          sound: ${{ job.status == 'success' && 'glass' || 'alarm' }}
+          body: |
+            ${{ job.status == 'success' && '✅ 编译成功，固件已上传 Artifacts' || '❌ 编译失败，请查看日志' }}
+            源码: ${{ env.REPO_URL }} @ ${{ env.REPO_BRANCH }}
+            配置: ${{ env.CONFIG_FILE }}
+            耗时: ${{ env.DURATION }}
+          url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
